@@ -326,6 +326,7 @@ def cmd_check(_):
             print(f"Could not read the key's details: {e}")
         else:
             print(f"Key type {i['kind']}; {describe(i)}.")
+            print("Permissions: " + (", ".join(sorted(i["scopes"])) or "not listed"))
             if i["scopes"] and "instagram_content_publish" not in i["scopes"]:
                 raise Problem("The key can't publish. Add instagram_content_publish and make a new key.")
     ids = all_ids()
