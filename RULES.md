@@ -42,3 +42,7 @@ Setting "Automatic posting" to `off` pauses everything. Changing the times or po
 
 ## Pausing
 13. Scheduled posts keep going. Pausing other marketing work, such as making new Reels, doesn't stop them. They stop only when landyn asks for posting itself to be switched off. *(landyn: "those should never stop")*
+
+## When it runs
+14. The poster only wakes around posting time: from about noon to 11 PM Chicago, which leaves room for GitHub's late timer and for retries. It runs on GitHub and uses none of landyn's Claude tokens. *(landyn: only at posting time; the exact hours are Claude's choice)*
+15. Claude makes one short check after each posting time, and tells landyn only if something failed. *(landyn: checks only at posting time)*
