@@ -159,6 +159,13 @@ class PosterTest(unittest.TestCase):
     def test_future_post_waits(self):
         self.post(minutes_ago=-30); self.go("run"); self.assertEqual(self.srv.calls, [])
 
+    def test_two_due_posts_are_spaced_out(self):
+        self.post("a", minutes_ago=20); self.post("b", minutes_ago=10)
+        self.go("run"); self.assertIn("waits", self.go("run")); self.assertEqual(self.count("media_publish"), 1)
+        f = self.root / "state/a.json"; s = json.loads(f.read_text()); self.assertEqual(s["status"], "posted")
+        s["updated"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=4)).isoformat(); f.write_text(json.dumps(s))
+        self.git("commit", "-qam", "older"); self.go("run"); self.assertEqual(self.state("b")["status"], "posted")
+
     def test_very_late_post_is_held(self):
         self.post(minutes_ago=13 * 60); self.go("run", ok=False); self.go("run")
         self.assertEqual(self.state()["status"], "missed"); self.assertEqual(self.srv.calls, [])
@@ -202,7 +209,8 @@ class PosterTest(unittest.TestCase):
         self.assertIn("not image/jpeg", self.go("check", ok=False))
 
     def test_uses_the_right_account_with_either_kind_of_key(self):
-        self.post(); self.post("b"); self.go("run"); self.env["IG_TOKEN"] = IGKEY; self.go("run")
+        self.post(); self.post("b"); self.go("run"); (self.root / "state/a.json").write_text('{"status": "missed"}')
+        self.env["IG_TOKEN"] = IGKEY; self.go("run")
         self.assertEqual([p for p, _ in self.srv.calls if p.endswith("/media")], ["/v26.0/77/media"] * 2)
         self.assertEqual((self.count("assigned_instagram_accounts"), self.count("me")), (1, 1))
 

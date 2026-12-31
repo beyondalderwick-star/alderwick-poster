@@ -4,6 +4,7 @@ Publishes approved posts to Instagram @beyondalderwick through Meta's official A
 
 - **Only approved posts go out.** Each post folder needs an `approval.json` whose fingerprint matches the words, time and pictures. Change anything afterwards and it stops being approved.
 - **Never twice.** The record in `state/` is saved before publishing. A post that fails while publishing is not retried.
+- **Never back to back.** At least 3 hours pass between two posts, even if the timer runs late.
 - **Late posts are held.** More than 12 hours late means it is marked missed instead of posted.
 - It never replies, comments or sends DMs.
 

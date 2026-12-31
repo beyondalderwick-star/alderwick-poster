@@ -18,6 +18,7 @@ ROOT = Path(os.environ.get("POSTER_ROOT", Path(__file__).resolve().parent))
 VERSION = "v26.0"
 ACCOUNT = "beyondalderwick"
 MAX_LATE = dt.timedelta(hours=12)   # later than this, ask landyn instead of posting
+MIN_GAP = dt.timedelta(hours=3)     # so a late timer never publishes two posts back to back
 MAX_TRIES = 3
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "20"))
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -367,6 +368,10 @@ def cmd_run(_):
             due.append((p["when"], pid, p, s))
     if not due:
         return print("Nothing approved is due.")
+    for f in (ROOT / "state").glob("*.json"):
+        s = read(f)
+        if s.get("status") == "posted" and now - dt.datetime.fromisoformat(s["updated"]) < MIN_GAP:
+            return print(f"{f.stem} went out less than 3 hours ago, so the next post waits.")
     when, pid, p, s = min(due, key=lambda d: d[:2])
     if now - when > MAX_LATE:
         save_state(pid, status="missed")
