@@ -39,3 +39,6 @@ Setting "Automatic posting" to `off` pauses everything. Changing the times or po
 10. No automatic replies or DMs. *(landyn)* No automatic comments, likes or follows either. *(Claude's choice)*
 11. It never deletes or edits a post that is live. *(Claude's choice)*
 12. It never spends money or runs ads. *(Claude's choice)*
+
+## Pausing
+13. Scheduled posts keep going. Pausing other marketing work, such as making new Reels, doesn't stop them. They stop only when landyn asks for posting itself to be switched off. *(landyn: "those should never stop")*
