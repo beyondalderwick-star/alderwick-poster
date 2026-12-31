@@ -1,6 +1,6 @@
 {
-  "status": "retrying",
+  "status": "missed",
   "tries": 1,
-  "problem": "Instagram answered 400 to v26.0/me/assigned_instagram_accounts: API access blocked. (code 200/5258005)",
-  "updated": "2026-12-31T18:26:12+00:00"
+  "problem": "Taken out of the queue: landyn is posting it by hand on December 31.",
+  "updated": "2026-12-31T23:47:36+00:00"
 }
