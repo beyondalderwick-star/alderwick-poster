@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Publishes approved Instagram posts at their scheduled time. Standard library only.
+
+  poster.py list      show the queue (no network, no key)
+  poster.py approve ID [ID...] --by NAME --quote "their words"
+  poster.py check     test the key and queued posts with Instagram; never publishes
+  poster.py run       publish at most one approved post that is due
+  poster.py renew     renew the 60-day key and store it back in GitHub
+
+The key is read from IG_TOKEN and is never printed or written to a file.
+"""
+import argparse, datetime as dt, hashlib, json, os, re, subprocess, sys, time
+import urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("POSTER_ROOT", Path(__file__).resolve().parent))
+API = os.environ.get("IG_API", "https://graph.instagram.com")
+VERSION = "v26.0"
+ACCOUNT = "beyondalderwick"
+MAX_LATE = dt.timedelta(hours=12)   # later than this, ask landyn instead of posting
+MAX_TRIES = 3
+POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "20"))
+ID_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+class Problem(Exception):
+    """A failure that is safe to print."""
+
+
+def token():
+    t = os.environ.get("IG_TOKEN", "").strip()
+    if not t:
+        raise Problem("The IG_TOKEN secret is missing.")
+    return t
+
+
+def scrub(text):
+    t = os.environ.get("IG_TOKEN", "").strip()
+    return str(text).replace(t, "***") if t else str(text)
+
+
+def call(method, path, **params):
+    data = urllib.parse.urlencode({**params, "access_token": token()})
+    url = f"{API}/{path}"
+    req = (urllib.request.Request(f"{url}?{data}") if method == "GET"
+           else urllib.request.Request(url, data=data.encode(), method="POST"))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read()).get("error", {})
+            detail = err.get("error_user_msg") or err.get("message") or ""
+            detail = f"{detail} (code {err.get('code')}/{err.get('error_subcode')})"
+        except Exception:
+            detail = "no details"
+        raise Problem(scrub(f"Instagram answered {e.code} to {path}: {detail}")) from None
+    except (OSError, ValueError) as e:
+        raise Problem(scrub(f"No usable answer from Instagram for {path}: {e}")) from None
+
+
+# ---- posts and approvals ----
+
+def load(pid):
+    if not ID_RE.fullmatch(pid):
+        raise Problem(f"Bad post name: {pid}")
+    folder = ROOT / "posts" / pid
+    p = json.loads((folder / "post.json").read_text())
+    p["id"], p["folder"] = pid, folder
+    p["when"] = dt.datetime.fromisoformat(p["publish_at"]).replace(tzinfo=ZoneInfo(p["timezone"]))
+    imgs, video = p.setdefault("images", []), p.get("video")
+    if video:
+        if imgs:
+            raise Problem(f"{pid}: use either a video or pictures, not both")
+        f = folder / video
+        if Path(video).name != video or not re.fullmatch(r"[A-Za-z0-9._-]+\.mp4", video) or not f.is_file():
+            raise Problem(f"{pid}: video {video} is missing or badly named")
+        if not isinstance(p.get("ai_generated"), bool):
+            raise Problem(f"{pid}: say whether the video uses an AI voice or footage (ai_generated: true or false)")
+        if f.stat().st_size > 95_000_000:   # GitHub refuses files over 100 MB
+            raise Problem(f"{pid}: {video} must be under 95 MB")
+        if not index_first(f):
+            raise Problem(f"{pid}: {video} must be saved for streaming (ffmpeg -movflags +faststart)")
+    elif not 1 <= len(imgs) <= 10:
+        raise Problem(f"{pid}: needs a video, or 1 to 10 pictures")
+    if len(p["caption"]) > 2200 or len(re.findall(r"#\w+", p["caption"])) > 30:
+        raise Problem(f"{pid}: caption is over Instagram's limit")
+    for i in imgs:
+        f = folder / i["file"]
+        if Path(i["file"]).name != i["file"] or not f.is_file():
+            raise Problem(f"{pid}: picture {i['file']} is missing")
+        if f.read_bytes()[:3] != b"\xff\xd8\xff" or f.stat().st_size > 8_000_000:
+            raise Problem(f"{pid}: {i['file']} must be a JPEG under 8 MB")
+    return p
+
+
+def index_first(path):
+    """Instagram needs an MP4's index (moov) before its content (mdat)."""
+    with path.open("rb") as f:
+        while len(h := f.read(8)) == 8:
+            size, kind = int.from_bytes(h[:4], "big"), h[4:]
+            if kind in (b"moov", b"mdat"):
+                return kind == b"moov"
+            if size == 1:
+                size = int.from_bytes(f.read(8), "big") - 8
+            if size < 8:
+                return False
+            f.seek(size - 8, 1)
+    return False
+
+
+def check_reel(p):
+    """Instagram's Reel rules, checked when a post is approved rather than when it is due."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json",
+                              str(p["folder"] / p["video"])], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        raise Problem(f"{p['id']}: ffprobe could not read the video") from None
+    info = json.loads(out)
+    v = next((s for s in info["streams"] if s["codec_type"] == "video"), {})
+    a = next((s for s in info["streams"] if s["codec_type"] == "audio"), {})
+    n, d = map(int, v.get("avg_frame_rate", "0/1").split("/"))
+    wrong = [msg for ok, msg in [
+        (v.get("codec_name") in ("h264", "hevc"), "video must be H.264 or HEVC"),
+        (v.get("pix_fmt") == "yuv420p", "colour format must be yuv420p"),
+        (d and 23 <= n / d <= 60, "must be 23 to 60 frames a second"),
+        (v.get("width", 0) * 16 == v.get("height", 1) * 9, "shape must be 9:16"),
+        (v.get("width", 9999) <= 1920, "too wide"),
+        (a.get("codec_name") == "aac", "needs an AAC sound track"),
+        (int(a.get("sample_rate", 0)) <= 48000 and a.get("channels", 9) <= 2, "sound must be 48 kHz or less, mono or stereo"),
+        (3 <= float(info["format"].get("duration", 0)) <= 900, "must be 3 seconds to 15 minutes"),
+        (int(info["format"].get("bit_rate", 0)) <= 25_000_000, "over 25 Mbps"),
+    ] if not ok]
+    if wrong:
+        raise Problem(f"{p['id']}: " + "; ".join(wrong))
+
+
+def fingerprint(p):
+    """Covers everything landyn approves: words, time, and the pictures or video themselves."""
+    h = hashlib.sha256()
+    h.update(json.dumps([p["publish_at"], p["timezone"], p["caption"],
+                         [[i["file"], i["alt"]] for i in p["images"]],
+                         p.get("video"), p.get("cover_ms", 0), p.get("ai_generated", False)]).encode())
+    for name in [i["file"] for i in p["images"]] + ([p["video"]] if p.get("video") else []):
+        h.update(hashlib.sha256((p["folder"] / name).read_bytes()).digest())
+    return h.hexdigest()
+
+
+def approval_path(pid): return ROOT / "posts" / pid / "approval.json"
+def state_path(pid): return ROOT / "state" / f"{pid}.json"
+def read(path): return json.loads(path.read_text()) if path.exists() else {}
+
+
+def approved(p):
+    a = read(approval_path(p["id"]))
+    return bool(a.get("by")) and a.get("fingerprint") == fingerprint(p)
+
+
+def all_ids():
+    return sorted(d.parent.name for d in (ROOT / "posts").glob("*/post.json"))
+
+
+def save_state(pid, **new):
+    """Commit and push the record. If this fails, the caller must not publish."""
+    s = {**read(state_path(pid)), **new, "updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+    state_path(pid).parent.mkdir(exist_ok=True)
+    state_path(pid).write_text(json.dumps(s, indent=2) + "\n")
+    commit(state_path(pid), f"{pid}: {s['status']}")
+
+
+def commit(path, message):
+    if os.environ.get("NO_GIT"):
+        return
+    try:
+        subprocess.run(["git", "add", "--", str(path)], cwd=ROOT, check=True)
+        subprocess.run(["git", "commit", "-qm", message, "--", str(path)], cwd=ROOT, check=True)
+        for n in range(3):
+            if subprocess.run(["git", "push", "-q"], cwd=ROOT).returncode == 0:
+                return
+            subprocess.run(["git", "pull", "-q", "--rebase"], cwd=ROOT, check=True)
+    except subprocess.CalledProcessError:
+        pass
+    raise Problem("Could not save the posting record to GitHub.")
+
+
+# ---- Instagram ----
+
+def account_id():
+    me = call("GET", f"{VERSION}/me", fields="user_id,username")
+    if me.get("username") != ACCOUNT:
+        raise Problem(f"The key belongs to a different account, not @{ACCOUNT}.")
+    return me["user_id"]
+
+
+def head():
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def picture_url(p, name):
+    base = os.environ.get("MEDIA_BASE") or (
+        f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{head()}")
+    url = f"{base}/posts/{p['id']}/{urllib.parse.quote(name)}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as r:
+            kind = r.headers.get("Content-Type", "")
+    except OSError as e:
+        raise Problem(f"{p['id']}: {name} isn't publicly reachable ({e}). Is the repository public?") from None
+    if not kind.startswith("image/jpeg"):
+        raise Problem(f"{p['id']}: {name} is served as {kind}, not image/jpeg")
+    return url
+
+
+def video_url(p):
+    """Videos go through GitHub Pages: raw.githubusercontent.com doesn't label them as video."""
+    owner, repo = os.environ.get("GITHUB_REPOSITORY", "/").split("/")
+    base = os.environ.get("MEDIA_BASE") or f"https://{owner.lower()}.github.io/{repo}"
+    url = f"{base}/posts/{p['id']}/{p['video']}"
+    got = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r:
+            kind = r.headers.get("Content-Type", "")
+            while chunk := r.read(1 << 20):
+                got.update(chunk)
+    except OSError as e:
+        raise Problem(f"{p['id']}: the video isn't publicly reachable ({e}). Is GitHub Pages on?") from None
+    if not kind.startswith("video/"):
+        raise Problem(f"{p['id']}: the video is served as {kind}")
+    if got.digest() != hashlib.sha256((p["folder"] / p["video"]).read_bytes()).digest():
+        raise Problem(f"{p['id']}: the public copy isn't the approved video yet. GitHub Pages may still be updating.")
+    return url
+
+
+def wait_ready(cid, checks=15):
+    for _ in range(checks):
+        s = call("GET", f"{VERSION}/{cid}", fields="status_code").get("status_code")
+        if s == "FINISHED":
+            return
+        if s in ("ERROR", "EXPIRED"):
+            raise Problem(f"Instagram could not process the file ({s}).")
+        time.sleep(POLL_SECONDS)
+    raise Problem("Instagram took too long to process the post.")
+
+
+def prepare(p, uid):
+    """Upload as a hidden draft. Nothing is visible; Instagram deletes it after 24 hours."""
+    label = {"is_ai_generated": "true"} if p.get("ai_generated") else {}   # Instagram's AI label
+    if p.get("video"):
+        c = call("POST", f"{VERSION}/{uid}/media", media_type="REELS", video_url=video_url(p), caption=p["caption"],
+                 share_to_feed="true", thumb_offset=p.get("cover_ms", 0), **label)["id"]
+        wait_ready(c, 36)   # about 12 minutes; videos take longer than pictures
+        return c
+    many = len(p["images"]) > 1
+    urls = [picture_url(p, i["file"]) for i in p["images"]]
+    ids = []
+    for i, url in zip(p["images"], urls):
+        extra = {"is_carousel_item": "true"} if many else {"caption": p["caption"], **label}
+        ids.append(call("POST", f"{VERSION}/{uid}/media", image_url=url, alt_text=i["alt"], **extra)["id"])
+    for c in ids:
+        wait_ready(c)
+    if not many:
+        return ids[0]
+    c = call("POST", f"{VERSION}/{uid}/media", media_type="CAROUSEL",
+             children=",".join(ids), caption=p["caption"], **label)["id"]
+    wait_ready(c)
+    return c
+
+
+# ---- commands ----
+
+def cmd_list(_):
+    for pid in all_ids():
+        p = load(pid)
+        status = read(state_path(pid)).get("status") or ("approved" if approved(p) else "NOT approved, will not post")
+        print(f"{p['when']:%a %b %d %Y %H:%M %Z}  {pid}  {status}")
+
+
+def cmd_approve(a):
+    for pid in a.ids:
+        p = load(pid)
+        if p.get("video"):
+            check_reel(p)
+        approval_path(pid).write_text(json.dumps({
+            "by": a.by, "quote": a.quote, "fingerprint": fingerprint(p),
+            "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}, indent=2) + "\n")
+        print(f"Approved {pid}")
+
+
+def cmd_check(_):
+    uid = account_id()
+    print(f"Key works for @{ACCOUNT}.")
+    ids = all_ids()
+    if not ids:
+        return print("No posts in the queue to test.")
+    for pid in ids:
+        if not read(state_path(pid)).get("status"):
+            prepare(load(pid), uid)
+            print(f"{pid}: Instagram accepted the post. NOT published.")
+
+
+def cmd_run(_):
+    now = dt.datetime.now(dt.timezone.utc)
+    due = []
+    for pid in all_ids():
+        s = read(state_path(pid))
+        if s.get("status") == "publishing":   # an earlier run died halfway; only one run happens at a time
+            save_state(pid, status="failed", problem="Interrupted while publishing. Check Instagram.")
+            raise Problem(f"{pid} was interrupted while publishing. Check Instagram before trying again.")
+        if s.get("status") not in (None, "retrying"):
+            continue            # posted, publishing, missed or failed: never touch again
+        p = load(pid)
+        if p["when"] <= now and approved(p):
+            due.append((p["when"], pid, p, s))
+    if not due:
+        return print("Nothing approved is due.")
+    when, pid, p, s = min(due, key=lambda d: d[:2])
+    if now - when > MAX_LATE:
+        save_state(pid, status="missed")
+        raise Problem(f"{pid} is more than 12 hours late, so it was not posted. Pick a new time.")
+    try:
+        uid = account_id()
+        cid = prepare(p, uid)
+    except Problem as e:
+        tries = s.get("tries", 0) + 1
+        save_state(pid, status="failed" if tries >= MAX_TRIES else "retrying", tries=tries, problem=str(e))
+        raise
+    # Recorded before publishing, so a crash can never lead to the same post going out twice.
+    save_state(pid, status="publishing", draft=cid)
+    try:
+        media = call("POST", f"{VERSION}/{uid}/media_publish", creation_id=cid)["id"]
+    except (Problem, KeyError) as e:
+        try:
+            live = call("GET", f"{VERSION}/{cid}", fields="status_code").get("status_code") == "PUBLISHED"
+        except Problem:
+            live = False
+        if not live:
+            save_state(pid, status="failed", problem=f"{e}. Check Instagram before trying again.")
+            raise Problem(f"{pid}: {e}. It will not be retried; check Instagram first.") from None
+        media = None
+    link = None
+    if media:
+        try:
+            link = call("GET", f"{VERSION}/{media}", fields="permalink").get("permalink")
+        except Problem:
+            pass
+    save_state(pid, status="posted", media=media, link=link)
+    print(f"Posted {pid}: {link or 'live on Instagram'}")
+    if p.get("ai_generated"):
+        labelled = False
+        if media:
+            try:
+                labelled = call("GET", f"{VERSION}/{media}", fields="is_ai_generated").get("is_ai_generated")
+            except Problem:
+                pass
+        if not labelled:
+            raise Problem(f"{pid} is live, but its AI label could not be confirmed. Check it in the Instagram app.")
+
+
+def cmd_renew(_):
+    if not os.environ.get("GH_TOKEN"):
+        raise Problem("The SECRETS_TOKEN secret is missing, so the Instagram key can't be renewed.")
+    r = call("GET", "refresh_access_token", grant_type="ig_refresh_token")
+    new = r.get("access_token")
+    if not new:
+        raise Problem("Instagram did not return a renewed key.")
+    if os.environ.get("GITHUB_ACTIONS"):
+        print(f"::add-mask::{new}", flush=True)
+    done = subprocess.run(["gh", "secret", "set", "IG_TOKEN", "--repo", os.environ["GITHUB_REPOSITORY"]],
+                          input=new, text=True, capture_output=True)
+    if done.returncode:
+        raise Problem("GitHub refused to store the renewed key. SECRETS_TOKEN may have expired.")
+    days = int(r.get("expires_in", 0)) // 86400
+    f = ROOT / "state" / "key-renewed.txt"
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(f"{dt.date.today()} good for {days} days\n")
+    commit(f, "Instagram key renewed")   # also keeps GitHub from pausing an idle schedule
+    print(f"Key renewed, good for {days} days.")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(required=True)
+    for name, fn in [("list", cmd_list), ("check", cmd_check), ("run", cmd_run), ("renew", cmd_renew)]:
+        sub.add_parser(name).set_defaults(fn=fn)
+    a = sub.add_parser("approve")
+    a.add_argument("ids", nargs="+"); a.add_argument("--by", required=True); a.add_argument("--quote", required=True)
+    a.set_defaults(fn=cmd_approve)
+    args = ap.parse_args()
+    try:
+        args.fn(args)
+    except Problem as e:
+        sys.exit(f"PROBLEM: {scrub(e)}")
+
+
+if __name__ == "__main__":
+    main()
