@@ -8,7 +8,7 @@ The poster reads the table below every time it runs. If a rule is missing or can
 
 | Rule | Setting | Who decided |
 |---|---|---|
-| Automatic posting | on | landyn |
+| Automatic posting | off | landyn |
 | Posts per day | 2 | landyn |
 | Posting times | 12:00, 17:00 | Claude's choice |
 | Time zone | America/Chicago | Claude's choice, landyn's local time |
