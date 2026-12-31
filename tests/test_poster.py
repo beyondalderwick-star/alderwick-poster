@@ -35,7 +35,7 @@ class Fake(BaseHTTPRequestHandler):
             out = {"data": [{"permission": p, "status": "granted"} for p in s.scopes]}
         elif path.endswith("/media"):
             s.n += 1; out = {"id": f"c{s.n}"}
-            if s.media_error: code, out = 400, {"error": {"message": f"bad {q['access_token']}", "code": 1}}
+            if s.media_error or (s.story_error and q.get("media_type") == "STORIES"): code, out = 400, {"error": {"message": f"bad {q['access_token']}", "code": 1}}
         elif path.endswith("/media_publish"):
             out = {"id": "m1"}
             if s.publish_error: code, out = 500, {"error": {"message": "oops", "code": 2}}
@@ -53,7 +53,7 @@ class PosterTest(unittest.TestCase):
         self.tmp = Path(t.name); self.root = self.tmp / "work"
         self.srv = s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
         s.calls, s.n, s.username, s.kind = [], 0, "beyondalderwick", "image/jpeg"
-        s.no_debug = False
+        s.no_debug = s.story_error = False
         s.labelled, s.expires, s.scopes = True, 0, ["instagram_basic", "instagram_content_publish"]
         s.root, s.vkind, s.stale = self.root, "video/mp4", b""
         s.media_error = s.publish_error = s.actually_live = False
@@ -63,6 +63,8 @@ class PosterTest(unittest.TestCase):
         self.git("init", "-q", "--bare", str(self.tmp / "remote"), cwd=self.tmp)
         self.git("clone", "-q", str(self.tmp / "remote"), str(self.root), cwd=self.tmp)
         self.git("config", "user.name", "t"); self.git("config", "user.email", "t@example.com")
+        rules = (HERE / "RULES.md").read_text()
+        (self.root / "RULES.md").write_text(rules.replace("| 12:00, 17:00 |", "| any |").replace("| Posts per day | 2 |", "| Posts per day | 25 |"))
         base = f"http://127.0.0.1:{s.server_port}"
         self.env = {**os.environ, "POSTER_ROOT": str(self.root), "IG_API": base, "MEDIA_BASE": base,
                     "IG_TOKEN": KEY, "POLL_SECONDS": "0", "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}
@@ -116,7 +118,9 @@ class PosterTest(unittest.TestCase):
     def test_reel_posts_once(self):
         self.reel(); self.go("run"); self.go("run")
         m = [q for p, q in self.srv.calls if p.endswith("/media")]
-        self.assertEqual(len(m), 1); self.assertEqual(self.count("media_publish"), 1)
+        self.assertEqual(len(m), 2); self.assertEqual(self.count("media_publish"), 2)
+        self.assertEqual((m[1]["media_type"], m[1]["is_ai_generated"], "caption" in m[1]), ("STORIES", "true", False))
+        self.assertEqual((self.state("r")["status"], self.state("r")["story"]), ("posted", "posted"))
         self.assertEqual((m[0]["media_type"], m[0]["thumb_offset"], m[0]["caption"]), ("REELS", "1500", "Sail"))
         self.assertTrue(m[0]["video_url"].endswith("/posts/r/v.mp4"))
 
@@ -128,12 +132,52 @@ class PosterTest(unittest.TestCase):
     def test_missing_ai_label_is_reported_but_not_reposted(self):
         self.reel(); self.srv.labelled = False
         self.assertIn("AI label", self.go("run", ok=False)); self.go("run")
-        self.assertEqual(self.count("media_publish"), 1); self.assertEqual(self.state("r")["status"], "posted")
+        self.assertEqual(self.count("media_publish"), 2); self.assertEqual(self.state("r")["status"], "posted")
+
+    def test_story_failure_never_touches_the_reel(self):
+        self.reel(); self.srv.story_error = True
+        for _ in range(3): self.assertIn("story not posted", self.go("run", ok=False))
+        self.go("run"); self.assertEqual(self.count("media_publish"), 1)
+        self.assertEqual((self.state("r")["status"], self.state("r")["story"]), ("posted", "failed"))
+
+    def test_story_retry_works_and_does_not_repeat_the_reel(self):
+        self.reel(); self.srv.story_error = True; self.go("run", ok=False); self.srv.story_error = False
+        self.go("run"); self.go("run"); self.assertEqual(self.count("media_publish"), 2)
+        self.assertEqual(self.state("r")["story"], "posted")
+
+    def test_interrupted_story_is_not_repeated(self):
+        self.reel(); (self.root / "state").mkdir(exist_ok=True)
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        (self.root / "state/r.json").write_text(json.dumps({"status": "posted", "posted_at": now, "story": "publishing"}))
+        self.go("run", ok=False); self.go("run"); self.assertEqual(self.srv.calls, [])
+
+    def rule(self, old, new):
+        f = self.root / "RULES.md"; s = f.read_text(); self.assertIn(old, s); f.write_text(s.replace(old, new))
+
+    def test_stories_can_be_turned_off(self):
+        self.reel(); self.rule("the story | yes", "the story | no"); self.go("run"); self.assertEqual(self.count("media"), 1)
+
+    def test_posting_can_be_paused(self):
+        self.post(); self.rule("posting | on", "posting | off"); self.go("run"); self.assertEqual(self.srv.calls, [])
+
+    def test_unreadable_rules_stop_everything(self):
+        self.post(); self.rule("least | 3 |", "least | three |")
+        self.assertIn("nothing will be posted", self.go("run", ok=False)); self.assertEqual(self.srv.calls, [])
+
+    def test_timetable_is_enforced_when_approving(self):
+        self.rule("| any |", "| 12:00, 17:00 |"); self.rule("per day | 25", "per day | 1")
+        for pid in "abc": self.post(pid, approve=False)
+        def at(pid, t):
+            f = self.root / f"posts/{pid}/post.json"; d = json.loads(f.read_text()); d["publish_at"] = t; f.write_text(json.dumps(d))
+            return self.go("approve", pid, "--by", "landyn", "--quote", "y", ok=t in good)
+        good = ["2027-03-01T12:00", "2027-03-02T17:00"]
+        at("a", good[0]); self.assertIn("isn't one of", at("b", "2027-03-02T13:00")); at("b", good[1])
+        self.assertIn("already has 1", at("c", "2027-03-01T17:00"))
 
     def test_bad_reels_cannot_be_approved(self):
         self.assertIn("streaming", self.reel(faststart=False, ok=False))
         self.assertIn("9:16", self.reel(size="480x480", ok=False))
-        self.assertIn("3 seconds", self.reel(secs=2, ok=False))
+        self.assertIn("3 to 60 seconds", self.reel(secs=2, ok=False))
         self.assertIn("sound", self.reel("-an", ok=False))
 
     def test_changed_reel_or_cover_cancels_approval(self):
@@ -151,7 +195,7 @@ class PosterTest(unittest.TestCase):
 
     def test_any_edit_cancels_approval(self):
         for pid, edit in [("a", "caption"), ("b", "picture")]:
-            self.post(pid); d = self.root / "posts" / pid
+            self.post(pid, minutes_ago=5 if pid == "a" else 4); d = self.root / "posts" / pid
             if edit == "caption": (d / "post.json").write_text((d / "post.json").read_text().replace("Hi", "Yo"))
             else: (d / "0.jpg").write_bytes(b"\xff\xd8\xffzzz")
         self.go("run"); self.assertEqual(self.srv.calls, [])
@@ -163,7 +207,7 @@ class PosterTest(unittest.TestCase):
         self.post("a", minutes_ago=20); self.post("b", minutes_ago=10)
         self.go("run"); self.assertIn("waits", self.go("run")); self.assertEqual(self.count("media_publish"), 1)
         f = self.root / "state/a.json"; s = json.loads(f.read_text()); self.assertEqual(s["status"], "posted")
-        s["updated"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=4)).isoformat(); f.write_text(json.dumps(s))
+        s["posted_at"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=4)).isoformat(); f.write_text(json.dumps(s))
         self.git("commit", "-qam", "older"); self.go("run"); self.assertEqual(self.state("b")["status"], "posted")
 
     def test_very_late_post_is_held(self):
@@ -209,7 +253,7 @@ class PosterTest(unittest.TestCase):
         self.assertIn("not image/jpeg", self.go("check", ok=False))
 
     def test_uses_the_right_account_with_either_kind_of_key(self):
-        self.post(); self.post("b"); self.go("run"); (self.root / "state/a.json").write_text('{"status": "missed"}')
+        self.post(); self.post("b", minutes_ago=4); self.go("run"); (self.root / "state/a.json").write_text('{"status": "missed"}')
         self.env["IG_TOKEN"] = IGKEY; self.go("run")
         self.assertEqual([p for p, _ in self.srv.calls if p.endswith("/media")], ["/v26.0/77/media"] * 2)
         self.assertEqual((self.count("assigned_instagram_accounts"), self.count("me")), (1, 1))

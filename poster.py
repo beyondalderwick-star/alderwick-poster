@@ -17,9 +17,6 @@ from zoneinfo import ZoneInfo
 ROOT = Path(os.environ.get("POSTER_ROOT", Path(__file__).resolve().parent))
 VERSION = "v26.0"
 ACCOUNT = "beyondalderwick"
-MAX_LATE = dt.timedelta(hours=12)   # later than this, ask landyn instead of posting
-MIN_GAP = dt.timedelta(hours=3)     # so a late timer never publishes two posts back to back
-MAX_TRIES = 3
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "20"))
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
@@ -70,6 +67,45 @@ def call(method, path, **params):
         raise Problem(scrub(f"No usable answer from Instagram for {path}: {e}")) from None
 
 
+# ---- rules ----
+
+def load_rules():
+    """Reads the settings table in RULES.md. Anything missing or unclear stops all posting."""
+    try:
+        rows = dict(re.findall(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|[^|]*\|\s*$",
+                               (ROOT / "RULES.md").read_text(), re.M))
+        switch = {"on": True, "yes": True, "off": False, "no": False}
+        number = lambda k, low, high: next(n for n in [int(rows[k])] if low <= n <= high)
+        times = [t.strip() for t in rows["Posting times"].split(",")]
+        for t in times:
+            if t != "any" and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t):
+                raise ValueError(t)
+        ZoneInfo(rows["Time zone"])
+        return {"on": switch[rows["Automatic posting"].lower()],
+                "stories": switch[rows["Also post Reels to the story"].lower()],
+                "per_day": number("Posts per day", 1, 25), "times": times, "zone": rows["Time zone"],
+                "gap": number("Hours between posts, at least", 0, 24),
+                "late": number("Hours late before a post is held", 1, 24),
+                "tries": number("Tries before giving up", 1, 10),
+                "hashtags": number("Hashtags per post, at most", 0, 30)}
+    except (OSError, KeyError, ValueError, StopIteration) as e:
+        raise Problem(f"RULES.md can't be read ({type(e).__name__}: {e}), so nothing will be posted.") from None
+
+
+def check_slot(p, rules):
+    """Checked when a post is approved, so the queue can't break the timetable."""
+    if p["timezone"] != rules["zone"]:
+        raise Problem(f"{p['id']}: the time zone must be {rules['zone']}")
+    if "any" not in rules["times"] and f"{p['when']:%H:%M}" not in rules["times"]:
+        raise Problem(f"{p['id']}: {p['when']:%H:%M} isn't one of the posting times in RULES.md")
+    others = [json.loads((ROOT / "posts" / i / "post.json").read_text())["publish_at"]
+              for i in all_ids() if i != p["id"] and read(state_path(i)).get("status") not in ("missed", "failed")]
+    if p["publish_at"] in others:
+        raise Problem(f"{p['id']}: another post already has {p['publish_at']}")
+    if sum(o[:10] == p["publish_at"][:10] for o in others) >= rules["per_day"]:
+        raise Problem(f"{p['id']}: {p['publish_at'][:10]} already has {rules['per_day']} posts")
+
+
 # ---- posts and approvals ----
 
 def load(pid):
@@ -94,7 +130,7 @@ def load(pid):
             raise Problem(f"{pid}: {video} must be saved for streaming (ffmpeg -movflags +faststart)")
     elif not 1 <= len(imgs) <= 10:
         raise Problem(f"{pid}: needs a video, or 1 to 10 pictures")
-    if len(p["caption"]) > 2200 or len(re.findall(r"#\w+", p["caption"])) > 5:
+    if len(p["caption"]) > 2200:
         raise Problem(f"{pid}: caption is over Instagram's limit")
     for i in imgs:
         f = folder / i["file"]
@@ -139,7 +175,7 @@ def check_reel(p):
         (v.get("width", 9999) <= 1920, "too wide"),
         (a.get("codec_name") == "aac", "needs an AAC sound track"),
         (int(a.get("sample_rate", 0)) <= 48000 and a.get("channels", 9) <= 2, "sound must be 48 kHz or less, mono or stereo"),
-        (3 <= float(info["format"].get("duration", 0)) <= 900, "must be 3 seconds to 15 minutes"),
+        (3 <= float(info["format"].get("duration", 0)) <= 60, "must be 3 to 60 seconds, so it also fits the story"),
         (int(info["format"].get("bit_rate", 0)) <= 25_000_000, "over 25 Mbps"),
     ] if not ok]
     if wrong:
@@ -176,7 +212,7 @@ def save_state(pid, **new):
     s = {**read(state_path(pid)), **new, "updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
     state_path(pid).parent.mkdir(exist_ok=True)
     state_path(pid).write_text(json.dumps(s, indent=2) + "\n")
-    commit(state_path(pid), f"{pid}: {s['status']}")
+    commit(state_path(pid), f"{pid}: story {new['story']}" if "story" in new else f"{pid}: {s['status']}")
 
 
 def commit(path, message):
@@ -301,6 +337,14 @@ def prepare(p, uid):
     return c
 
 
+def prepare_story(p, uid):
+    """The same video as a hidden story draft. Instagram takes no caption, link or sticker here."""
+    label = {"is_ai_generated": "true"} if p["ai_generated"] else {}
+    c = call("POST", f"{VERSION}/{uid}/media", media_type="STORIES", video_url=video_url(p), **label)["id"]
+    wait_ready(c, 36)
+    return c
+
+
 # ---- commands ----
 
 def cmd_list(_):
@@ -311,8 +355,12 @@ def cmd_list(_):
 
 
 def cmd_approve(a):
+    rules = load_rules()
     for pid in a.ids:
         p = load(pid)
+        check_slot(p, rules)
+        if len(re.findall(r"#\w+", p["caption"])) > rules["hashtags"]:
+            raise Problem(f"{pid}: more than {rules['hashtags']} hashtags")
         if p.get("video"):
             check_reel(p)
         approval_path(pid).write_text(json.dumps({
@@ -351,9 +399,38 @@ def cmd_check(_):
     p = min(waiting, key=lambda p: p["when"])   # only the next one, to keep this quick
     prepare(p, uid)
     print(f"{p['id']}: Instagram accepted the post. NOT published.")
+    if p.get("video") and load_rules()["stories"]:
+        prepare_story(p, uid)
+        print(f"{p['id']}: Instagram accepted the story. NOT published.")
 
 
-def cmd_run(_):
+def publish(uid, cid):
+    """Returns the media id, or None if it is live but Instagram's answer got lost."""
+    try:
+        return call("POST", f"{VERSION}/{uid}/media_publish", creation_id=cid)["id"]
+    except (Problem, KeyError) as e:
+        try:
+            if call("GET", f"{VERSION}/{cid}", fields="status_code").get("status_code") == "PUBLISHED":
+                return None
+        except Problem:
+            pass
+        raise Problem(f"{e}. It will not be retried; check Instagram first.") from None
+
+
+def check_label(media, what):
+    try:
+        if media and call("GET", f"{VERSION}/{media}", fields="is_ai_generated").get("is_ai_generated"):
+            return
+    except Problem:
+        pass
+    raise Problem(f"{what} is live, but its AI label could not be confirmed. Check it in the Instagram app.")
+
+
+def posted_at(s):
+    return dt.datetime.fromisoformat(s.get("posted_at") or s["updated"])
+
+
+def run_post(rules):
     now = dt.datetime.now(dt.timezone.utc)
     due = []
     for pid in all_ids():
@@ -362,7 +439,7 @@ def cmd_run(_):
             save_state(pid, status="failed", problem="Interrupted while publishing. Check Instagram.")
             raise Problem(f"{pid} was interrupted while publishing. Check Instagram before trying again.")
         if s.get("status") not in (None, "retrying"):
-            continue            # posted, publishing, missed or failed: never touch again
+            continue            # posted, missed or failed: never touch again
         p = load(pid)
         if p["when"] <= now and approved(p):
             due.append((p["when"], pid, p, s))
@@ -370,12 +447,12 @@ def cmd_run(_):
         return print("Nothing approved is due.")
     for f in (ROOT / "state").glob("*.json"):
         s = read(f)
-        if s.get("status") == "posted" and now - dt.datetime.fromisoformat(s["updated"]) < MIN_GAP:
-            return print(f"{f.stem} went out less than 3 hours ago, so the next post waits.")
+        if s.get("status") == "posted" and now - posted_at(s) < dt.timedelta(hours=rules["gap"]):
+            return print(f"{f.stem} went out less than {rules['gap']} hours ago, so the next post waits.")
     when, pid, p, s = min(due, key=lambda d: d[:2])
-    if now - when > MAX_LATE:
+    if now - when > dt.timedelta(hours=rules["late"]):
         save_state(pid, status="missed")
-        raise Problem(f"{pid} is more than 12 hours late, so it was not posted. Pick a new time.")
+        raise Problem(f"{pid} is more than {rules['late']} hours late, so it was not posted. Pick a new time.")
     if not os.environ.get("IG_TOKEN", "").strip():
         # It will be posted by hand, so a key added later must not post it a second time.
         save_state(pid, status="missed", problem="No Instagram key when it was due.")
@@ -385,38 +462,76 @@ def cmd_run(_):
         cid = prepare(p, uid)
     except Problem as e:
         tries = s.get("tries", 0) + 1
-        save_state(pid, status="failed" if tries >= MAX_TRIES else "retrying", tries=tries, problem=str(e))
+        save_state(pid, status="failed" if tries >= rules["tries"] else "retrying", tries=tries, problem=str(e))
         raise
     # Recorded before publishing, so a crash can never lead to the same post going out twice.
     save_state(pid, status="publishing", draft=cid)
     try:
-        media = call("POST", f"{VERSION}/{uid}/media_publish", creation_id=cid)["id"]
-    except (Problem, KeyError) as e:
-        try:
-            live = call("GET", f"{VERSION}/{cid}", fields="status_code").get("status_code") == "PUBLISHED"
-        except Problem:
-            live = False
-        if not live:
-            save_state(pid, status="failed", problem=f"{e}. Check Instagram before trying again.")
-            raise Problem(f"{pid}: {e}. It will not be retried; check Instagram first.") from None
-        media = None
+        media = publish(uid, cid)
+    except Problem as e:
+        save_state(pid, status="failed", problem=str(e))
+        raise Problem(f"{pid}: {e}") from None
     link = None
     if media:
         try:
             link = call("GET", f"{VERSION}/{media}", fields="permalink").get("permalink")
         except Problem:
             pass
-    save_state(pid, status="posted", media=media, link=link)
+    save_state(pid, status="posted", media=media, link=link,
+               posted_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
     print(f"Posted {pid}: {link or 'live on Instagram'}")
     if p.get("ai_generated"):
-        labelled = False
-        if media:
-            try:
-                labelled = call("GET", f"{VERSION}/{media}", fields="is_ai_generated").get("is_ai_generated")
-            except Problem:
-                pass
-        if not labelled:
-            raise Problem(f"{pid} is live, but its AI label could not be confirmed. Check it in the Instagram app.")
+        check_label(media, pid)
+
+
+def run_story(rules):
+    """Puts a Reel that is already live on the story. Only touches the story_ part of its record."""
+    now = dt.datetime.now(dt.timezone.utc)
+    if not rules["stories"] or not os.environ.get("IG_TOKEN", "").strip():
+        return
+    for pid in all_ids():
+        s = read(state_path(pid))
+        if s.get("story") == "publishing":
+            save_state(pid, story="failed", story_problem="Interrupted while publishing. Check Instagram.")
+            raise Problem(f"{pid}: its story was interrupted while publishing. It will not be retried.")
+        if (s.get("status") != "posted" or s.get("story") not in (None, "retrying")
+                or now - posted_at(s) > dt.timedelta(hours=rules["late"])):
+            continue
+        p = load(pid)
+        if not p.get("video") or not approved(p):
+            continue
+        try:
+            uid = account_id()
+            cid = prepare_story(p, uid)
+        except Problem as e:
+            tries = s.get("story_tries", 0) + 1
+            save_state(pid, story="failed" if tries >= rules["tries"] else "retrying",
+                       story_tries=tries, story_problem=str(e))
+            raise Problem(f"{pid}: story not posted. {e}") from None
+        save_state(pid, story="publishing")
+        try:
+            media = publish(uid, cid)
+        except Problem as e:
+            save_state(pid, story="failed", story_problem=str(e))
+            raise Problem(f"{pid}: story: {e}") from None
+        save_state(pid, story="posted", story_media=media)
+        print(f"Posted {pid} to the story.")
+        if p["ai_generated"]:
+            check_label(media, f"{pid}'s story")
+
+
+def cmd_run(_):
+    rules = load_rules()
+    if not rules["on"]:
+        return print("Automatic posting is off in RULES.md.")
+    problems = []
+    for step in (run_post, run_story):   # a problem in one never stops the other
+        try:
+            step(rules)
+        except Problem as e:
+            problems.append(str(e))
+    if problems:
+        raise Problem(" | ".join(problems))
 
 
 def note_key(text):

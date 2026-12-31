@@ -2,6 +2,8 @@
 
 Publishes approved posts to Instagram @beyondalderwick through Meta's official API. Free, no scheduling service.
 
+The rules it follows are in [RULES.md](RULES.md), which the poster reads every time it runs.
+
 - **Only approved posts go out.** Each post folder needs an `approval.json` whose fingerprint matches the words, time and pictures. Change anything afterwards and it stops being approved.
 - **Never twice.** The record in `state/` is saved before publishing. A post that fails while publishing is not retried.
 - **Never back to back.** At least 3 hours pass between two posts, even if the timer runs late.
@@ -25,6 +27,6 @@ This repository must be public, because Instagram downloads the pictures and vid
 {"publish_at": "2027-01-01T17:00", "timezone": "America/Chicago", "caption": "...", "images": [{"file": "1.jpg", "alt": "..."}]}
 ```
 
-A Reel uses `"video": "reel.mp4"` instead of `images`, plus `"ai_generated": true` or `false` (true adds Instagram's AI label, required for a realistic AI voice) and an optional `"cover_ms"` (the moment used as the cover). It must be a 9:16 MP4 with sound (H.264 and AAC, faststart), 3 seconds to 15 minutes, under 95 MB. Approving checks all of that and needs ffprobe.
+A Reel uses `"video": "reel.mp4"` instead of `images`, plus `"ai_generated": true` or `false` (true adds Instagram's AI label, required for a realistic AI voice) and an optional `"cover_ms"` (the moment used as the cover). It must be a 9:16 MP4 with sound (H.264 and AAC, faststart), 3 to 60 seconds, under 95 MB. Approving checks all of that and needs ffprobe.
 
 `python3 poster.py list` shows the queue. `python3 -m unittest discover tests` runs the tests. To stop everything, disable the workflows in the Actions tab.
