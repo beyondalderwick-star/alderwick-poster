@@ -30,6 +30,9 @@ class Fake(BaseHTTPRequestHandler):
             out = {"data": [{"id": "1", "username": "other"}, {"id": "77", "username": s.username}]}
         elif path.endswith("/debug_token"):
             out = {"data": {"type": "SYSTEM_USER", "expires_at": s.expires, "scopes": s.scopes}}
+            if s.no_debug: code, out = 400, {"error": {"message": "no", "code": 100}}
+        elif path.endswith("/me/permissions"):
+            out = {"data": [{"permission": p, "status": "granted"} for p in s.scopes]}
         elif path.endswith("/media"):
             s.n += 1; out = {"id": f"c{s.n}"}
             if s.media_error: code, out = 400, {"error": {"message": f"bad {q['access_token']}", "code": 1}}
@@ -50,6 +53,7 @@ class PosterTest(unittest.TestCase):
         self.tmp = Path(t.name); self.root = self.tmp / "work"
         self.srv = s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
         s.calls, s.n, s.username, s.kind = [], 0, "beyondalderwick", "image/jpeg"
+        s.no_debug = False
         s.labelled, s.expires, s.scopes = True, 0, ["instagram_basic", "instagram_content_publish"]
         s.root, s.vkind, s.stale = self.root, "video/mp4", b""
         s.media_error = s.publish_error = s.actually_live = False
@@ -205,6 +209,11 @@ class PosterTest(unittest.TestCase):
     def test_check_catches_a_key_that_cannot_publish(self):
         self.srv.scopes = ["instagram_basic"]
         self.assertIn("can't publish", self.go("check", ok=False))
+
+    def test_key_details_when_meta_refuses_debug_token(self):
+        self.srv.no_debug = True; self.post()
+        self.assertIn("instagram_content_publish", self.go("check")); self.assertIn("didn't say", self.go("renew"))
+        self.srv.scopes = ["instagram_basic"]; self.assertIn("can't publish", self.go("check", ok=False))
 
     def test_key_expiry_warning(self):
         self.post(); self.assertIn("doesn't expire", self.go("renew"))

@@ -209,7 +209,11 @@ def account_id():
 
 def key_info():
     """Kind, permissions and expiry of a Unified or Facebook Login key. Holds nothing secret."""
-    d = call("GET", f"{VERSION}/debug_token", input_token=token()).get("data", {})
+    try:
+        d = call("GET", f"{VERSION}/debug_token", input_token=token()).get("data", {})
+    except Problem:   # Meta refuses this for system-user keys; permissions can still be listed
+        given = call("GET", f"{VERSION}/me/permissions").get("data", [])
+        d = {"scopes": [g["permission"] for g in given if g.get("status") == "granted"]}
     ends = [d[k] for k in ("expires_at", "data_access_expires_at") if d.get(k)]
     days = int((min(ends) - time.time()) // 86400) if ends else None
     return {"kind": d.get("type", "unknown"), "scopes": d.get("scopes", []), "days": days,
@@ -316,6 +320,16 @@ def cmd_approve(a):
         print(f"Approved {pid}")
 
 
+def can_read_stats(uid):
+    """Yes or no only: this repository's logs are public, so no numbers."""
+    try:
+        call("GET", f"{VERSION}/{uid}/insights", metric="reach", period="day", metric_type="total_value")
+        return True
+    except Problem as e:
+        print(f"Stats: {e}")
+        return False
+
+
 def cmd_check(_):
     uid = account_id()
     print(f"Key works for @{ACCOUNT}.")
@@ -329,13 +343,13 @@ def cmd_check(_):
             print("Permissions: " + (", ".join(sorted(i["scopes"])) or "not listed"))
             if i["scopes"] and "instagram_content_publish" not in i["scopes"]:
                 raise Problem("The key can't publish. Add instagram_content_publish and make a new key.")
-    ids = all_ids()
-    if not ids:
+        print("Can read stats: " + ("yes" if can_read_stats(uid) else "no"))
+    waiting = [p for p in map(load, all_ids()) if not read(state_path(p["id"])).get("status")]
+    if not waiting:
         return print("No posts in the queue to test.")
-    for pid in ids:
-        if not read(state_path(pid)).get("status"):
-            prepare(load(pid), uid)
-            print(f"{pid}: Instagram accepted the post. NOT published.")
+    p = min(waiting, key=lambda p: p["when"])   # only the next one, to keep this quick
+    prepare(p, uid)
+    print(f"{p['id']}: Instagram accepted the post. NOT published.")
 
 
 def cmd_run(_):
@@ -409,6 +423,7 @@ def note_key(text):
 
 def cmd_renew(_):
     if not instagram_key():
+        account_id()   # fails loudly if the key has stopped working
         i = key_info()
         note_key(describe(i))
         print(f"Key type {i['kind']}; {describe(i)}.")
