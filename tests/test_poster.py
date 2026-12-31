@@ -43,6 +43,7 @@ class Fake(BaseHTTPRequestHandler):
         elif q.get("fields") == "is_ai_generated": out = {"is_ai_generated": s.labelled}
         elif q.get("fields") == "permalink": out = {"permalink": "https://instagram.test/p/1"}
         else: out = {"status_code": "PUBLISHED" if s.actually_live and s.published() else "FINISHED"}
+        if s.blocked: code, out = 400, {"error": {"message": "API access blocked.", "code": 200, "error_subcode": 5258005}}
         body = json.dumps(out).encode()
         self.send_response(code); self.end_headers(); self.wfile.write(body)
 
@@ -53,6 +54,7 @@ class PosterTest(unittest.TestCase):
         self.tmp = Path(t.name); self.root = self.tmp / "work"
         self.srv = s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
         s.calls, s.n, s.username, s.kind = [], 0, "beyondalderwick", "image/jpeg"
+        s.blocked = False
         s.no_debug = s.story_error = False
         s.labelled, s.expires, s.scopes = True, 0, ["instagram_basic", "instagram_content_publish"]
         s.root, s.vkind, s.stale = self.root, "video/mp4", b""
@@ -236,6 +238,13 @@ class PosterTest(unittest.TestCase):
         self.post(); self.srv.media_error = True
         for _ in range(3): self.go("run", ok=False)
         self.go("run"); self.assertEqual(self.count("media"), 3); self.assertEqual(self.count("media_publish"), 0)
+
+    def test_app_block_uses_no_tries_and_posts_once_lifted(self):
+        self.post(); self.srv.blocked = True
+        for _ in range(5): self.assertIn("API access blocked", self.go("run", ok=False))
+        self.assertEqual((self.state()["status"], self.state().get("tries")), ("retrying", None))
+        self.srv.blocked = False; self.go("run"); self.go("run")
+        self.assertEqual((self.state()["status"], self.count("media_publish")), ("posted", 1))
 
     def test_interrupted_run_is_not_repeated(self):
         self.post(); (self.root / "state").mkdir(); (self.root / "state/a.json").write_text('{"status": "publishing"}')

@@ -33,6 +33,7 @@ Setting "Automatic posting" to `off` pauses everything. Changing the times or po
 ## When something goes wrong
 7. Nothing is ever posted twice. If it isn't clear whether a post went out, the poster stops and Claude checks Instagram first. *(Claude's choice)*
 8. If a post fails before it goes out, the poster tries again on its next run, up to the limit above, then stops. *(Claude's choice)*
+   If Meta blocks the whole app, that doesn't use up a try. The post waits until the block lifts or it is too late. *(Claude's choice)*
 9. A post that is too late is held for a new time, not posted. *(Claude's choice)*
 
 ## What it never does

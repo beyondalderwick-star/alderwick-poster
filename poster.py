@@ -25,6 +25,10 @@ class Problem(Exception):
     """A failure that is safe to print."""
 
 
+class Blocked(Problem):
+    """Meta is refusing the whole app. Not the post's fault, so it doesn't use up a try."""
+
+
 def token():
     t = os.environ.get("IG_TOKEN", "").strip()
     if not t:
@@ -56,13 +60,16 @@ def call(method, path, **params):
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
+        kind = Problem
         try:
             err = json.loads(e.read()).get("error", {})
+            if err.get("error_subcode") == 5258005 or "API access blocked" in (err.get("message") or ""):
+                kind = Blocked
             detail = err.get("error_user_msg") or err.get("message") or ""
             detail = f"{detail} (code {err.get('code')}/{err.get('error_subcode')})"
         except Exception:
             detail = "no details"
-        raise Problem(scrub(f"Instagram answered {e.code} to {path}: {detail}")) from None
+        raise kind(scrub(f"Instagram answered {e.code} to {path}: {detail}")) from None
     except (OSError, ValueError) as e:
         raise Problem(scrub(f"No usable answer from Instagram for {path}: {e}")) from None
 
@@ -460,6 +467,10 @@ def run_post(rules):
     try:
         uid = account_id()
         cid = prepare(p, uid)
+    except Blocked as e:
+        if s.get("problem") != str(e):   # record it once, then keep waiting quietly
+            save_state(pid, status="retrying", problem=str(e))
+        raise
     except Problem as e:
         tries = s.get("tries", 0) + 1
         save_state(pid, status="failed" if tries >= rules["tries"] else "retrying", tries=tries, problem=str(e))
@@ -503,6 +514,8 @@ def run_story(rules):
         try:
             uid = account_id()
             cid = prepare_story(p, uid)
+        except Blocked:
+            raise
         except Problem as e:
             tries = s.get("story_tries", 0) + 1
             save_state(pid, story="failed" if tries >= rules["tries"] else "retrying",
