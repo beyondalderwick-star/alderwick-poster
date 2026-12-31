@@ -1,12 +1,13 @@
 """Runs the real poster.py against a stand-in Instagram and a real local git remote."""
-import datetime as dt, json, os, subprocess, sys, tempfile, threading, unittest
+import datetime as dt, json, os, subprocess, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent.parent
-KEY = "SECRETKEY123"
+KEY = "EAASECRETKEY123"
+IGKEY = "IGAASECRETKEY9"
 NEW = "RENEWEDKEY456"
 
 
@@ -25,6 +26,10 @@ class Fake(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in q.items()}
         s.calls.append((path, q)); code = 200
         if path.endswith("/me"): out = {"user_id": "77", "username": s.username}
+        elif path.endswith("/assigned_instagram_accounts"):
+            out = {"data": [{"id": "1", "username": "other"}, {"id": "77", "username": s.username}]}
+        elif path.endswith("/debug_token"):
+            out = {"data": {"type": "SYSTEM_USER", "expires_at": s.expires, "scopes": s.scopes}}
         elif path.endswith("/media"):
             s.n += 1; out = {"id": f"c{s.n}"}
             if s.media_error: code, out = 400, {"error": {"message": f"bad {q['access_token']}", "code": 1}}
@@ -45,7 +50,7 @@ class PosterTest(unittest.TestCase):
         self.tmp = Path(t.name); self.root = self.tmp / "work"
         self.srv = s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
         s.calls, s.n, s.username, s.kind = [], 0, "beyondalderwick", "image/jpeg"
-        s.labelled = True
+        s.labelled, s.expires, s.scopes = True, 0, ["instagram_basic", "instagram_content_publish"]
         s.root, s.vkind, s.stale = self.root, "video/mp4", b""
         s.media_error = s.publish_error = s.actually_live = False
         s.published = lambda: self.count("media_publish")
@@ -76,7 +81,7 @@ class PosterTest(unittest.TestCase):
     def go(self, *a, ok=True):
         r = subprocess.run([sys.executable, str(HERE / "poster.py"), *a], env=self.env, capture_output=True, text=True)
         self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
-        for k in (KEY, NEW): self.assertNotIn(k, r.stdout + r.stderr)
+        for k in (KEY, IGKEY, NEW): self.assertNotIn(k, r.stdout + r.stderr)
         return r.stdout + r.stderr
 
     def test_posts_once_and_records_it_on_the_remote(self):
@@ -187,10 +192,25 @@ class PosterTest(unittest.TestCase):
         self.post(); self.srv.kind = "text/html"
         self.assertIn("not image/jpeg", self.go("check", ok=False))
 
+    def test_uses_the_right_account_with_either_kind_of_key(self):
+        self.post(); self.post("b"); self.go("run"); self.env["IG_TOKEN"] = IGKEY; self.go("run")
+        self.assertEqual([p for p, _ in self.srv.calls if p.endswith("/media")], ["/v26.0/77/media"] * 2)
+        self.assertEqual((self.count("assigned_instagram_accounts"), self.count("me")), (1, 1))
+
+    def test_check_catches_a_key_that_cannot_publish(self):
+        self.srv.scopes = ["instagram_basic"]
+        self.assertIn("can't publish", self.go("check", ok=False))
+
+    def test_key_expiry_warning(self):
+        self.post(); self.assertIn("doesn't expire", self.go("renew"))
+        self.srv.expires = int(time.time()) + 40 * 86400; self.assertIn("39 more days", self.go("renew"))
+        self.srv.expires = int(time.time()) + 5 * 86400; self.assertIn("expires soon", self.go("renew", ok=False))
+        self.assertEqual(self.count("refresh_access_token"), 0)
+
     def test_renew_stores_new_key_without_showing_it(self):
         self.post(); b = self.tmp / "bin"; b.mkdir()
         (b / "gh").write_text(f'#!/bin/sh\necho "$@" > {self.tmp}/args\ncat > {self.tmp}/got\n'); (b / "gh").chmod(0o755)
-        self.env.update(PATH=f"{b}:{self.env['PATH']}", GH_TOKEN="x", GITHUB_REPOSITORY="o/r")
+        self.env.update(PATH=f"{b}:{self.env['PATH']}", GH_TOKEN="x", IG_TOKEN=IGKEY, GITHUB_REPOSITORY="o/r")
         self.go("renew")
         self.assertEqual((self.tmp / "got").read_text(), NEW); self.assertNotIn(NEW, (self.tmp / "args").read_text())
 

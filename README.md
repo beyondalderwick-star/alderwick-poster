@@ -13,8 +13,8 @@ This repository must be public, because Instagram downloads the pictures and vid
 
 | Name | What |
 |---|---|
-| `IG_TOKEN` | Instagram access token from the Meta app |
-| `SECRETS_TOKEN` | GitHub fine-grained token for this repository only, with Secrets: read and write. Stores the renewed Instagram token each week. |
+| `IG_TOKEN` | Access token from the Meta app. Unified Login and Instagram Login tokens both work. |
+| `SECRETS_TOKEN` | Only for Instagram Login tokens, which last 60 days. GitHub fine-grained token for this repository only, with Secrets: read and write. Stores the renewed Instagram token each week. |
 
 ## Post format
 

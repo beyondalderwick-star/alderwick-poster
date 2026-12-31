@@ -5,7 +5,7 @@
   poster.py approve ID [ID...] --by NAME --quote "their words"
   poster.py check     test the key and queued posts with Instagram; never publishes
   poster.py run       publish at most one approved post that is due
-  poster.py renew     renew the 60-day key and store it back in GitHub
+  poster.py renew     check when the key expires, and renew it if this kind can be renewed
 
 The key is read from IG_TOKEN and is never printed or written to a file.
 """
@@ -15,7 +15,6 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ROOT = Path(os.environ.get("POSTER_ROOT", Path(__file__).resolve().parent))
-API = os.environ.get("IG_API", "https://graph.instagram.com")
 VERSION = "v26.0"
 ACCOUNT = "beyondalderwick"
 MAX_LATE = dt.timedelta(hours=12)   # later than this, ask landyn instead of posting
@@ -35,6 +34,16 @@ def token():
     return t
 
 
+def instagram_key():
+    """Keys made with Instagram Login start with IG. Unified Login and Facebook Login keys don't."""
+    return token().startswith("IG")
+
+
+def api():
+    return os.environ.get("IG_API") or (
+        "https://graph.instagram.com" if instagram_key() else "https://graph.facebook.com")
+
+
 def scrub(text):
     t = os.environ.get("IG_TOKEN", "").strip()
     return str(text).replace(t, "***") if t else str(text)
@@ -42,7 +51,7 @@ def scrub(text):
 
 def call(method, path, **params):
     data = urllib.parse.urlencode({**params, "access_token": token()})
-    url = f"{API}/{path}"
+    url = f"{api()}/{path}"
     req = (urllib.request.Request(f"{url}?{data}") if method == "GET"
            else urllib.request.Request(url, data=data.encode(), method="POST"))
     try:
@@ -187,10 +196,30 @@ def commit(path, message):
 # ---- Instagram ----
 
 def account_id():
-    me = call("GET", f"{VERSION}/me", fields="user_id,username")
-    if me.get("username") != ACCOUNT:
-        raise Problem(f"The key belongs to a different account, not @{ACCOUNT}.")
-    return me["user_id"]
+    if instagram_key():
+        me = call("GET", f"{VERSION}/me", fields="user_id,username")
+        found = [{"id": me.get("user_id"), "username": me.get("username")}]
+    else:   # here /me is a system user, so ask which Instagram accounts it was given
+        found = call("GET", f"{VERSION}/me/assigned_instagram_accounts", fields="id,username").get("data", [])
+    for a in found:
+        if a.get("username") == ACCOUNT and a.get("id"):
+            return a["id"]
+    raise Problem(f"The key works but isn't connected to @{ACCOUNT}.")
+
+
+def key_info():
+    """Kind, permissions and expiry of a Unified or Facebook Login key. Holds nothing secret."""
+    d = call("GET", f"{VERSION}/debug_token", input_token=token()).get("data", {})
+    ends = [d[k] for k in ("expires_at", "data_access_expires_at") if d.get(k)]
+    days = int((min(ends) - time.time()) // 86400) if ends else None
+    return {"kind": d.get("type", "unknown"), "scopes": d.get("scopes", []), "days": days,
+            "known": "expires_at" in d}
+
+
+def describe(i):
+    if not i["known"]:
+        return "Meta didn't say when it expires"
+    return "it doesn't expire" if i["days"] is None else f"it lasts {i['days']} more days"
 
 
 def head():
@@ -290,6 +319,15 @@ def cmd_approve(a):
 def cmd_check(_):
     uid = account_id()
     print(f"Key works for @{ACCOUNT}.")
+    if not instagram_key():
+        try:
+            i = key_info()
+        except Problem as e:
+            print(f"Could not read the key's details: {e}")
+        else:
+            print(f"Key type {i['kind']}; {describe(i)}.")
+            if i["scopes"] and "instagram_content_publish" not in i["scopes"]:
+                raise Problem("The key can't publish. Add instagram_content_publish and make a new key.")
     ids = all_ids()
     if not ids:
         return print("No posts in the queue to test.")
@@ -357,7 +395,21 @@ def cmd_run(_):
             raise Problem(f"{pid} is live, but its AI label could not be confirmed. Check it in the Instagram app.")
 
 
+def note_key(text):
+    f = ROOT / "state" / "key-checked.txt"
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(f"{dt.date.today()} {text}\n")
+    commit(f, "Instagram key checked")   # also keeps GitHub from pausing an idle schedule
+
+
 def cmd_renew(_):
+    if not instagram_key():
+        i = key_info()
+        note_key(describe(i))
+        print(f"Key type {i['kind']}; {describe(i)}.")
+        if i["days"] is not None and i["days"] < 14:
+            raise Problem("The Instagram key expires soon. Make a new one and save it as IG_TOKEN.")
+        return
     if not os.environ.get("GH_TOKEN"):
         raise Problem("The SECRETS_TOKEN secret is missing, so the Instagram key can't be renewed.")
     r = call("GET", "refresh_access_token", grant_type="ig_refresh_token")
@@ -371,10 +423,7 @@ def cmd_renew(_):
     if done.returncode:
         raise Problem("GitHub refused to store the renewed key. SECRETS_TOKEN may have expired.")
     days = int(r.get("expires_in", 0)) // 86400
-    f = ROOT / "state" / "key-renewed.txt"
-    f.parent.mkdir(exist_ok=True)
-    f.write_text(f"{dt.date.today()} good for {days} days\n")
-    commit(f, "Instagram key renewed")   # also keeps GitHub from pausing an idle schedule
+    note_key(f"renewed, good for {days} days")
     print(f"Key renewed, good for {days} days.")
 
 
