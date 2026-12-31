@@ -93,7 +93,7 @@ def load(pid):
             raise Problem(f"{pid}: {video} must be saved for streaming (ffmpeg -movflags +faststart)")
     elif not 1 <= len(imgs) <= 10:
         raise Problem(f"{pid}: needs a video, or 1 to 10 pictures")
-    if len(p["caption"]) > 2200 or len(re.findall(r"#\w+", p["caption"])) > 30:
+    if len(p["caption"]) > 2200 or len(re.findall(r"#\w+", p["caption"])) > 5:
         raise Problem(f"{pid}: caption is over Instagram's limit")
     for i in imgs:
         f = folder / i["file"]
@@ -356,6 +356,10 @@ def cmd_run(_):
     if now - when > MAX_LATE:
         save_state(pid, status="missed")
         raise Problem(f"{pid} is more than 12 hours late, so it was not posted. Pick a new time.")
+    if not os.environ.get("IG_TOKEN", "").strip():
+        # It will be posted by hand, so a key added later must not post it a second time.
+        save_state(pid, status="missed", problem="No Instagram key when it was due.")
+        raise Problem(f"{pid} is due but there is no Instagram key. Post it by hand.")
     try:
         uid = account_id()
         cid = prepare(p, uid)

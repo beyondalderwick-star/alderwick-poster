@@ -159,6 +159,11 @@ class PosterTest(unittest.TestCase):
         self.post(minutes_ago=13 * 60); self.go("run", ok=False); self.go("run")
         self.assertEqual(self.state()["status"], "missed"); self.assertEqual(self.srv.calls, [])
 
+    def test_key_added_after_the_due_time_does_not_post(self):
+        self.post(); self.env["IG_TOKEN"] = ""
+        self.assertIn("by hand", self.go("run", ok=False)); self.env["IG_TOKEN"] = KEY; self.go("run")
+        self.assertEqual(self.srv.calls, []); self.assertEqual(self.state()["status"], "missed")
+
     def test_no_publish_if_record_cannot_be_saved(self):
         self.post(); self.git("remote", "set-url", "origin", str(self.tmp / "gone"))
         self.go("run", ok=False); self.assertEqual(self.count("media_publish"), 0)
